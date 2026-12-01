@@ -5,6 +5,7 @@
 ## Before you run it
 
 - PowerShell 7 and the ExchangeOnlineManagement module 3.x (`Install-Module ExchangeOnlineManagement -Scope CurrentUser`)
+- For an Excel workbook: the ImportExcel module (`Install-Module ImportExcel -Scope CurrentUser`). Without it the script saves CSV files instead
 - The account you sign in with must be in the **Content Explorer List Viewer** role group (Purview portal > Settings > Roles and scopes > Role groups). Without it, `Export-ContentExplorerData` isn't available and the script stops with a message. A new role can take up to an hour to apply.
 
 ## Run it
@@ -17,17 +18,21 @@ A Microsoft sign-in window opens. Sign in with the admin account that has the ro
 
 | Option | What it does |
 |---|---|
-| `-BySite` | Also writes counts per site and per OneDrive to a second CSV |
+| `-BySite` | Also adds counts per site and per OneDrive (a "By site" sheet, or a second CSV) |
 | `-Workload SPO,ODB,EXO` | Choose workloads. Default is SharePoint (`SPO`) and OneDrive (`ODB`). `EXO` counts emails, `Teams` counts Teams messages |
 | `-LabelName "Confidential","Internal"` | Count only these labels (display name, name or GUID) |
 | `-SkipConnect` | Use a `Connect-IPPSSession` session that's already open |
-| `-OutFolder <path>` | Where the CSVs go (default: the script's folder) |
+| `-OutFolder <path>` | Where the output goes (default: the script's folder) |
+| `-Csv` | Save CSV files instead of an Excel workbook |
 
 ## What you get
 
 - On screen: a table of label, count per workload and total, then the total of labelled items across all labels.
-- `LabelCounts-<date>.csv`: one row per label with Label (sublabels shown as `Parent / Child`), LabelGuid, Priority, a count per workload, Total, TagNameUsed and Notes.
-- `LabelCounts-BySite-<date>.csv` (with `-BySite`): Content Explorer's per-location rows, with Label and Workload columns added. The other columns are whatever Content Explorer returns.
+- `LabelCounts-<date>.xlsx`, an Excel workbook with these sheets:
+  - **Label counts**: one row per label with Label (sublabels shown as `Parent / Child`), LabelGuid, Priority, a count per workload, Total, TagNameUsed and Notes, plus a totals row
+  - **By site** (with `-BySite`): Content Explorer's per-location rows, with Label and Workload columns added. The other columns are whatever Content Explorer returns
+  - **About**: when it ran, which workloads, how many labels and labelled items, and the data-lag note
+- With `-Csv`, or without ImportExcel: `LabelCounts-<date>.csv` and `LabelCounts-BySite-<date>.csv` instead.
 
 ## How it works
 

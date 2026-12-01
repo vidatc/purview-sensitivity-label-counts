@@ -8,9 +8,10 @@
     and nothing is changed.
 
     For each label from Get-Label it asks Content Explorer for the total number of items in
-    each workload (SharePoint and OneDrive by default) and writes one row per label to a CSV.
+    each workload (SharePoint and OneDrive by default) and saves one row per label to an Excel
+    workbook (LabelCounts-<date>.xlsx, needs the ImportExcel module) or CSV.
 
-    With -BySite it also writes a second CSV with the counts per site (SharePoint) and per
+    With -BySite it also adds a "By site" sheet with the counts per site (SharePoint) and per
     OneDrive, using Content Explorer's aggregated view.
 
     Needs:
@@ -37,7 +38,11 @@
     Use the Security & Compliance session that's already open.
 
 .PARAMETER OutFolder
-    Where the CSVs go. Default: the script's folder.
+    Where the output goes. Default: the script's folder.
+
+.PARAMETER Csv
+    Save CSV files instead of an Excel workbook. CSV is also used if the ImportExcel module
+    isn't installed.
 
 .EXAMPLE
     .\Get-LabelCounts.ps1 -UserPrincipalName admin@contoso.onmicrosoft.com
@@ -58,7 +63,9 @@ param(
 
     [switch]$SkipConnect,
 
-    [string]$OutFolder = $PSScriptRoot
+    [string]$OutFolder = $PSScriptRoot,
+
+    [switch]$Csv
 )
 
 $ErrorActionPreference = 'Stop'
@@ -214,15 +221,12 @@ Write-Progress -Activity 'Counting labelled items' -Completed
 # ---------------------------------------------------------------- output
 
 if (-not (Test-Path $OutFolder)) { New-Item -ItemType Directory -Path $OutFolder | Out-Null }
-$outCsv = Join-Path $OutFolder "LabelCounts-$stamp.csv"
-$rows | Export-Csv -Path $outCsv -Encoding utf8
 
 $cols = @('Label') + $Workload + @('Total')
 $rows | Format-Table -Property $cols -AutoSize | Out-Host
 
-$grand = ($rows | Measure-Object -Property Total -Sum).Sum
+$grand = [int64]($rows | Measure-Object -Property Total -Sum).Sum
 Write-Host ("Labelled items across all labels: {0:N0}" -f $grand) -ForegroundColor Green
-Write-Host "Saved: $outCsv"
 
 $flagged = $rows | Where-Object Notes
 if ($flagged) {
@@ -230,10 +234,52 @@ if ($flagged) {
     $flagged | Format-Table Label, Notes -AutoSize -Wrap | Out-Host
 }
 
+# Per-site records can have different properties, so union the column names.
+$siteOut = $null
 if ($siteRows.Count) {
-    $siteCsv = Join-Path $OutFolder "LabelCounts-BySite-$stamp.csv"
-    # Records can have different properties, so union the column names.
     $allCols = $siteRows | ForEach-Object { $_.PSObject.Properties.Name } | Select-Object -Unique
-    $siteRows | Select-Object -Property $allCols | Export-Csv -Path $siteCsv -Encoding utf8
-    Write-Host "Saved: $siteCsv ($($siteRows.Count) rows)"
+    $siteOut = $siteRows | Select-Object -Property $allCols
+}
+
+$useExcel = -not $Csv -and (Get-Module -ListAvailable ImportExcel)
+if (-not $Csv -and -not $useExcel) {
+    Write-Warning 'ImportExcel module not found, so saving CSV files instead. For an Excel workbook: Install-Module ImportExcel -Scope CurrentUser'
+}
+
+if ($useExcel) {
+    Import-Module ImportExcel
+    $xlsx = Join-Path $OutFolder "LabelCounts-$stamp.xlsx"
+
+    # Blank workload cells (label not recognised) stay blank; everything else is a number.
+    $totals = @{}
+    foreach ($w in @($Workload) + 'Total') { $totals[$w] = 'Sum' }
+    $rows | Export-Excel -Path $xlsx -WorksheetName 'Label counts' -TableName 'LabelCounts' -TableStyle Medium2 `
+        -AutoSize -FreezeTopRow -BoldTopRow -TableTotalSettings $totals -NumberFormat '#,##0'
+
+    if ($siteOut) {
+        $siteOut | Export-Excel -Path $xlsx -WorksheetName 'By site' -TableName 'BySite' -TableStyle Medium2 `
+            -AutoSize -FreezeTopRow -BoldTopRow
+    }
+
+    $about = @(
+        [pscustomobject]@{ Item = 'Run at';            Value = (Get-Date -Format 'dd/MM/yyyy HH:mm') }
+        [pscustomobject]@{ Item = 'Source';            Value = 'Microsoft Purview Content Explorer (Export-ContentExplorerData)' }
+        [pscustomobject]@{ Item = 'Workloads';         Value = (($Workload | ForEach-Object { @{SPO='SharePoint';ODB='OneDrive';EXO='Exchange';Teams='Teams'}[$_] }) -join ', ') }
+        [pscustomobject]@{ Item = 'Labels counted';    Value = $rows.Count }
+        [pscustomobject]@{ Item = 'Labelled items';    Value = $grand }
+        [pscustomobject]@{ Item = 'Note';              Value = 'Content Explorer counts can be up to about 7 days behind. Only labelled items are counted.' }
+    )
+    $about | Export-Excel -Path $xlsx -WorksheetName 'About' -AutoSize -BoldTopRow
+
+    Write-Host "Saved: $xlsx"
+}
+else {
+    $outCsv = Join-Path $OutFolder "LabelCounts-$stamp.csv"
+    $rows | Export-Csv -Path $outCsv -Encoding utf8
+    Write-Host "Saved: $outCsv"
+    if ($siteOut) {
+        $siteCsv = Join-Path $OutFolder "LabelCounts-BySite-$stamp.csv"
+        $siteOut | Export-Csv -Path $siteCsv -Encoding utf8
+        Write-Host "Saved: $siteCsv ($($siteRows.Count) rows)"
+    }
 }
