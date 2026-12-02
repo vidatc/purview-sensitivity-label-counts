@@ -7,7 +7,7 @@
     the Purview dashboard, and counts them by label, workload, how applied and site.
 
     Checked against a tenant's dashboard on 02/12/2026 for the last 7 days: total 210,762 vs 212.0K,
-    Internal 175,503 vs 176.73k, Confidential 35,199 vs 35.04k, SharePoint 206,696 vs 208.22k,
+    top label 175,503 vs 176.73k, second label 35,199 vs 35.04k, SharePoint 206,696 vs 208.22k,
     Exchange 2,248 vs 2.2k, auto 208,379 vs 209.75k. Small gaps come from the moving 7-day window.
 
     Fields used (as returned by Activity explorer): Activity, Workload, SensitivityLabel (label GUID),
