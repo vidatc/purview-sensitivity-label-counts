@@ -4,11 +4,11 @@ Two scripts that report sensitivity label use across a Microsoft 365 tenant:
 
 | | `Get-LabelCounts.ps1` | `Get-LabelActivity.ps1` |
 |---|---|---|
-| Source | Content Explorer | Unified audit log (the Purview Information Protection dashboard's source) |
-| Counts | Files that have each label now | Label applied/changed events, and distinct items, in a period |
-| Period | All time (up to ~7 days behind) | Last 1 to 180 days |
+| Source | Content Explorer | Activity explorer (the Purview Information Protection dashboard's source) |
+| Counts | Files that have each label now | Label applied/changed activities in a period, matching the Purview dashboard |
+| Period | All time (up to ~7 days behind) | Last 1 to 29 days (default 7) |
 | How labelled | No | Yes: auto-labelling, default label, manual |
-| Workloads | SharePoint, OneDrive | SharePoint, OneDrive, Exchange |
+| Workloads | SharePoint, OneDrive | SharePoint, OneDrive, Exchange, endpoint devices |
 
 If your numbers need to match the Purview dashboard, use `Get-LabelActivity.ps1`. [Jump to it](#label-activity-matches-the-purview-dashboard).
 
@@ -74,23 +74,26 @@ The expected numbers are listed at the bottom of the test file. So far the scrip
 
 ## Label activity (matches the Purview dashboard)
 
-`Get-LabelActivity.ps1` rebuilds the Purview Information Protection dashboard ("Key metrics", "Label distribution and adoption") from the **Unified audit log**, using `Search-UnifiedAuditLog`.
+`Get-LabelActivity.ps1` gives the same counts as the Purview Information Protection dashboard ("Key metrics", "Sensitivity label usage", "Label activities by workload", "Label activities by application method"). The dashboard is built from **Activity explorer**, so the script reads Activity explorer with `Export-ActivityExplorerData`.
 
-It reads these label events (names from Microsoft's audit activity list):
+Checked against a real tenant's dashboard, last 7 days:
 
-| Event | Where it comes from |
-|---|---|
-| `FileSensitivityLabelApplied`, `FileSensitivityLabelChanged` | Office for the web, SharePoint details pane, Teams Files tab, auto-labelling policies |
-| `SensitivityLabelApplied`, `SensitivityLabelUpdated` | Microsoft 365 desktop and mobile apps |
-| RecordType `MIPLabel` | Emails labelled in Exchange (skip with `-NoEmail`) |
-| RecordType `MipAutoLabelSharePointItem` | Auto-labelling policy records in SharePoint and OneDrive. Simulation matches (`RuleMode` Audit, no `LabelId`) are skipped because no label was applied (skip all with `-NoAutoLabelRecords`) |
+| | Script | Dashboard |
+|---|---|---|
+| Total labelled items | 210,762 | 212.0K |
+| Top label | 175,503 | 176.73k |
+| Second label | 35,199 | 35.04k |
+| SharePoint | 206,696 | 208.22k |
+| Exchange | 2,248 | 2.2k |
+| Endpoint devices | 1,682 | 1.63k |
+| Auto / default / manual | 208,379 / 2,018 / 251 | 209.75k / 1.97k / 241 |
 
-A search stops at 50,000 records, so the script splits the period into smaller time slices until each one fits. Duplicate records are skipped.
+The small gaps come from the dashboard's moving 7-day window (the screenshot and the run were taken at different times).
 
 ### Before you run it
 
 - PowerShell 7, ExchangeOnlineManagement 3.x, and ImportExcel for the workbook (otherwise CSV)
-- An account with the **View-Only Audit Logs** or **Audit Logs** role in Exchange Online. The script signs in to Exchange Online, then to Security & Compliance to get the label names
+- An account that can open Activity explorer in Purview (for example Compliance Administrator)
 
 ### Run it
 
@@ -100,17 +103,15 @@ A search stops at 50,000 records, so the script splits the period into smaller t
 
 | Option | What it does |
 |---|---|
-| `-Days 7` | Period back from now (1 to 180, default 30) |
-| `-StartDate` / `-EndDate` | Exact period instead of `-Days` |
-| `-NoEmail` | Files only, no email label events |
-| `-NoAutoLabelRecords` | Leave out auto-labelling policy records |
-| `-SaveRaw` | Also save every audit record to `LabelActivity-Raw-<date>.jsonl` |
+| `-Days 29` | Days back from now (1 to 29, default 7 like the dashboard) |
+| `-Activity LabelApplied,LabelChanged,LabelRemoved` | Which activities to count (default: applied and changed) |
 | `-Csv` | CSV files instead of Excel |
 | `-UserPrincipalName <email>` | Sign in as this account without the account picker |
+| `-SkipConnect` | Use a `Connect-IPPSSession` session that's already open |
 
 ### What you get
 
-`LabelActivity-<date>.xlsx`, with one sheet per dashboard panel:
+`LabelActivity-<date>.xlsx`, one sheet per dashboard panel:
 
 | Purview dashboard | Sheet |
 |---|---|
@@ -118,19 +119,13 @@ A search stops at 50,000 records, so the script splits the period into smaller t
 | Sensitivity label usage | By label |
 | Label activities by workload | By workload |
 | Label activities by application method | By how applied |
-| Not on the dashboard | By label and how, By site |
+| Not on the dashboard | By site (count per site and label) |
 
-Plus **How applied check** (each raw "how applied" value and the group it was put in) and **About** (period, source, events seen, field names).
-
-It also saves `LabelActivity-Sample-<date>.jsonl`: 5 raw records of each operation, for checking field names.
+Plus **About** (period, source, activity counts).
 
 ### Good to know
 
-- It counts labelling **activity** in the period, not every labelled file. For files that have each label now, use `Get-LabelCounts.ps1`.
-- Audit log history is 180 days on standard licensing.
-- The totals can be much lower than the Purview Information Protection dashboard. The dashboard's "labelled items" come from Microsoft's label analytics data, not from these audit events, so the script reports the label events the audit log actually holds.
-- `Find-LabelAuditSources.ps1` counts every label-related audit record type for a period and saves samples, to check what a tenant's audit log contains.
-- Auto-labelling policy records are always grouped as auto-labelling. A file can have both an auto-labelling record and a `FileSensitivityLabelApplied` event, so use the distinct item counts rather than events.
-- Microsoft doesn't document which audit field says *how* a file was labelled. The script reads `SensitivityLabelEventData.ActionSource` (then `ActionSource`, `ApplicationMode`) and groups 1 = default, 2 = auto, 3 or 4 = manual. For email, `ApplicationMode` Privileged = manual and Standard = auto, which is documented. Check the **How applied check** sheet after the first run.
-- Endpoint device labelling isn't in these audit events, so the dashboard's "Endpoint devices" number isn't included.
-- Tested with fake records only so far: `.\tests\Test-LabelActivityWithFakeData.ps1`.
+- Activity explorer only allows the last 30 days. The script ends the period 5 minutes before now, because a range that touches "now" or goes past 30 days is rejected.
+- Fields used: `Activity`, `Workload`, `SensitivityLabel` (the label GUID, turned into its name with `Get-Label`), `HowApplied` (Auto, Default, Manual), `FilePath` (for the site).
+- The Unified audit log and Content Explorer give different numbers: the audit log doesn't hold most auto-labelling activity, and Content Explorer counts files at rest. `Find-LabelAuditSources.ps1` counts each label-related audit record type if you need to check that.
+- Tested with fake data: `.\tests\Test-LabelActivityWithFakeData.ps1`.
