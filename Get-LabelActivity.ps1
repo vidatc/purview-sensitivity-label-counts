@@ -1,26 +1,33 @@
 <#
 .SYNOPSIS
-    Rebuilds the Purview Information Protection dashboard numbers (label activity) from Activity explorer.
+    Rebuilds the Purview Information Protection dashboard numbers (label activity) from the Unified audit log.
 
 .DESCRIPTION
-    The Purview dashboard ("Key metrics", "Label distribution and adoption") is built from
-    Activity explorer: every time a label is applied or changed. This script pulls the same events
-    with Export-ActivityExplorerData and summarises them:
+    Pulls sensitivity label events from the Unified audit log with Search-UnifiedAuditLog and
+    summarises them like the Purview dashboard ("Key metrics", "Label distribution and adoption"):
 
       - Summary: labelled items, auto-labelled, manually labelled, labelled by default
       - By label: events, distinct items, and items whose latest label in the period is this one
       - By how applied, by workload, by label and how applied, by site
 
-    Nothing is changed. Activity explorer keeps about 30 days of history.
+    Events read (names from Microsoft's audit activity list):
+      - FileSensitivityLabelApplied, FileSensitivityLabelChanged
+        (Office for the web, SharePoint details pane, Teams Files tab, auto-labelling policies)
+      - SensitivityLabelApplied, SensitivityLabelUpdated (Microsoft 365 desktop and mobile apps)
+      - RecordType MIPLabel (emails labelled in the Exchange transport pipeline)
+
+    Search-UnifiedAuditLog returns at most 50,000 records per search, so the period is split into
+    smaller time slices automatically until each slice is under the limit.
+
+    Nothing is changed.
 
     Needs:
       - PowerShell 7 and ExchangeOnlineManagement 3.x
-      - An account that can open Activity explorer in Purview (for example Compliance Administrator
-        or an Information Protection role). Without it Export-ActivityExplorerData is missing.
+      - An account with the "View-Only Audit Logs" or "Audit Logs" role in Exchange Online
       - ImportExcel for the Excel workbook (otherwise CSV files)
 
 .PARAMETER Days
-    How many days back from now. Default 30 (Activity explorer's limit). Ignored if -StartDate is set.
+    How many days back from now. Default 30. Ignored if -StartDate is set.
 
 .PARAMETER StartDate
     Start of the period. Use with -EndDate (default: now).
@@ -28,14 +35,15 @@
 .PARAMETER EndDate
     End of the period. Default: now.
 
-.PARAMETER Activity
-    Activity explorer activities to include. Default: LabelApplied, LabelChanged.
+.PARAMETER Operations
+    Audit operations to read. Default: FileSensitivityLabelApplied, FileSensitivityLabelChanged,
+    SensitivityLabelApplied, SensitivityLabelUpdated.
 
-.PARAMETER Workload
-    Only these workloads (SharePoint, OneDrive, Exchange, Endpoint). Default: all.
+.PARAMETER NoEmail
+    Skip email label events (RecordType MIPLabel).
 
 .PARAMETER SaveRaw
-    Also save every event as JSON lines (can be large) so the raw fields can be checked.
+    Also save every audit record's AuditData as JSON lines (can be large).
 
 .PARAMETER Csv
     Save CSV files instead of an Excel workbook.
@@ -48,17 +56,16 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateRange(1, 30)]
+    [ValidateRange(1, 180)]
     [int]$Days = 30,
 
     [datetime]$StartDate,
 
     [datetime]$EndDate,
 
-    [string[]]$Activity = @('LabelApplied', 'LabelChanged'),
+    [string[]]$Operations = @('FileSensitivityLabelApplied', 'FileSensitivityLabelChanged', 'SensitivityLabelApplied', 'SensitivityLabelUpdated'),
 
-    [ValidateSet('SharePoint', 'OneDrive', 'Exchange', 'Endpoint')]
-    [string[]]$Workload,
+    [switch]$NoEmail,
 
     [string]$UserPrincipalName,
 
@@ -68,7 +75,10 @@ param(
 
     [switch]$Csv,
 
-    [string]$OutFolder = $PSScriptRoot
+    [string]$OutFolder = $PSScriptRoot,
+
+    # Records per search before a time slice is split. Search-UnifiedAuditLog stops at 50,000.
+    [int]$SliceLimit = 45000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,12 +91,12 @@ if ($start -ge $end) { throw 'StartDate must be before EndDate.' }
 
 function Invoke-WithRetry {
     param([scriptblock]$Script, [string]$What)
-    $waits = 15, 45, 120
+    $waits = 15, 45, 120, 300
     for ($i = 0; ; $i++) {
         try { return & $Script }
         catch {
             $msg = $_.Exception.Message
-            $transient = $msg -match 'throttl|too many|429|timed? ?out|temporar|service unavailable|503|try again'
+            $transient = $msg -match 'throttl|too many|429|timed? ?out|temporar|service unavailable|503|try again|server side error'
             if (-not $transient -or $i -ge $waits.Count) { throw }
             Write-Warning "$What : $msg  (retry in $($waits[$i]) s)"
             Start-Sleep -Seconds $waits[$i]
@@ -94,48 +104,73 @@ function Invoke-WithRetry {
     }
 }
 
-# First non-empty value among several possible field names.
-function Get-Field {
-    param($Rec, [string[]]$Names)
-    foreach ($n in $Names) {
-        $p = $Rec.PSObject.Properties[$n]
-        if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return $p.Value }
+# Value at a dotted path (e.g. 'SensitivityLabelEventData.ActionSource'), or $null.
+function Get-PathValue {
+    param($Obj, [string]$Path)
+    $cur = $Obj
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $cur) { return $null }
+        $p = $cur.PSObject.Properties[$part]
+        if (-not $p) { return $null }
+        $cur = $p.Value
     }
-    return $null
+    return $cur
 }
 
-function Get-HowCategory {
-    param([string]$How)
-    if (-not $How) { return 'Unknown' }
-    switch -Regex ($How) {
-        'auto|policy|service|simulation' { return 'Auto-labelling' }
-        'default'                        { return 'Default label' }
-        'manual|standard|privileged|user|recommend|mandatory' { return 'Manual' }
-        default                          { return "Other ($How)" }
+# First non-empty value among several possible field paths. Returns @(value, path).
+function Get-Field {
+    param($Obj, [string[]]$Paths)
+    foreach ($n in $Paths) {
+        $v = Get-PathValue $Obj $n
+        if ($null -ne $v -and "$v" -ne '') { return , @($v, $n) }
     }
+    return , @($null, $null)
+}
+
+# Groups a raw "how applied" value into the dashboard's three buckets.
+# Email (MIPLabel) ApplicationMode is documented: Privileged = manual, Standard = automatic.
+# The numeric ActionSource mapping (1 default, 2 auto, 3 manual, 4 recommended) is not documented
+# by Microsoft and must be checked against the first real run.
+function Get-HowCategory {
+    param([string]$How, [bool]$SystemUser)
+    if ($How -match '^\d+$') {
+        switch ([int]$How) {
+            1 { return 'Default label' }
+            2 { return 'Auto-labelling' }
+            3 { return 'Manual' }
+            4 { return 'Manual' }
+        }
+    }
+    switch -Regex ($How) {
+        'default'                          { return 'Default label' }
+        'auto|policy|service|standard'     { return 'Auto-labelling' }
+        'manual|privileged|user|recommend|mandatory' { return 'Manual' }
+    }
+    if ($SystemUser) { return 'System (auto or default)' }
+    if (-not $How) { return 'Unknown' }
+    return "Other ($How)"
 }
 
 function Get-SiteFromPath {
-    param([string]$Path, [string]$Wl, [string]$Device)
+    param([string]$Path, [string]$SiteUrl, [string]$Wl)
+    if ($SiteUrl) { return $SiteUrl.TrimEnd('/') }
     if ($Path -match '^(https://[^/]+/(sites|teams|personal)/[^/]+)') { return $Matches[1] }
     if ($Path -match '^(https://[^/]+)/') { return $Matches[1] }
     if ($Wl -eq 'Exchange') { return '(Exchange)' }
-    if ($Wl -eq 'Endpoint') { if ($Device) { return "(Device) $Device" } else { return '(Endpoint)' } }
     return '(Unknown)'
 }
 
 $guidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+$systemRx = 'app@sharepoint|sharepoint\\system|^nt authority|serviceprincipal|^s-1-|@microsoft\.com$|^Microsoft'
 
-# Field names Activity explorer may use. The first one present wins.
+# AuditData field paths. The first one present wins.
 $F = @{
-    Activity = 'Activity'
-    Workload = 'Workload'
-    LabelId  = 'SensitivityLabelId', 'LabelId', 'SensitivityLabel'
-    LabelNm  = 'SensitivityLabelName', 'LabelName', 'SensitivityLabel'
-    How      = 'HowApplied', 'HowAppliedDetail', 'LabelEventType', 'LabelAppliedBy', 'ApplicationMode'
-    Item     = 'FilePath', 'ObjectId', 'TargetFilePath', 'ItemName', 'EmailId', 'MessageId', 'Id'
-    Time     = 'Happened', 'CreationTime', 'TimeStamp', 'Timestamp'
-    Device   = 'DeviceName', 'Device'
+    LabelId = 'SensitivityLabelId', 'SensitivityLabelEventData.SensitivityLabelId', 'LabelId', 'DestinationLabel'
+    LabelNm = 'LabelName', 'SensitivityLabelName'
+    How     = 'SensitivityLabelEventData.ActionSource', 'ActionSource', 'ApplicationMode', 'SensitivityLabelEventData.LabelEventType', 'LabelAction'
+    Item    = 'ObjectId', 'ItemName', 'SourceFileName'
+    Site    = 'SiteUrl'
+    Wl      = 'Workload'
 }
 
 # ---------------------------------------------------------------- connect
@@ -145,124 +180,162 @@ if (-not $SkipConnect) {
         throw 'ExchangeOnlineManagement module not found. Install-Module ExchangeOnlineManagement -Scope CurrentUser'
     }
     Import-Module ExchangeOnlineManagement
-    Write-Host 'Connecting to Security & Compliance PowerShell...' -ForegroundColor Cyan
-    if ($UserPrincipalName) { Connect-IPPSSession -UserPrincipalName $UserPrincipalName -ShowBanner:$false }
-    else { Connect-IPPSSession -ShowBanner:$false }
+    Write-Host 'Connecting to Exchange Online (audit log)...' -ForegroundColor Cyan
+    if ($UserPrincipalName) { Connect-ExchangeOnline -UserPrincipalName $UserPrincipalName -ShowBanner:$false }
+    else { Connect-ExchangeOnline -ShowBanner:$false }
 }
 
-if (-not (Get-Command Export-ActivityExplorerData -ErrorAction SilentlyContinue)) {
-    throw 'Export-ActivityExplorerData is not available in this session. The account needs a role that can open Activity explorer in Purview (for example Compliance Administrator). Add it, wait for it to apply, then reconnect.'
+if (-not (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
+    throw 'Search-UnifiedAuditLog is not available. The account needs the "View-Only Audit Logs" or "Audit Logs" role in Exchange Online.'
 }
 
 # ---------------------------------------------------------------- labels (GUID -> name)
 
-Write-Host 'Reading sensitivity labels...' -ForegroundColor Cyan
+# Get-Label lives in Security & Compliance PowerShell. Try it; fall back to GUIDs.
 $labelName = @{}
-try {
-    $all = @(Get-Label)
-    $byKey = @{}
-    foreach ($l in $all) { $byKey[[string]$l.Guid] = $l; if ($l.Name) { $byKey[[string]$l.Name] = $l } }
-    foreach ($l in $all) {
-        $parent = if ($l.ParentId) { $byKey[[string]$l.ParentId] } else { $null }
-        $labelName[([string]$l.Guid).ToLower()] = if ($parent) { "$($parent.DisplayName) / $($l.DisplayName)" } else { $l.DisplayName }
+if (-not (Get-Command Get-Label -ErrorAction SilentlyContinue) -and -not $SkipConnect) {
+    try {
+        Write-Host 'Connecting to Security & Compliance PowerShell for label names...' -ForegroundColor Cyan
+        if ($UserPrincipalName) { Connect-IPPSSession -UserPrincipalName $UserPrincipalName -ShowBanner:$false }
+        else { Connect-IPPSSession -ShowBanner:$false }
     }
+    catch { Write-Warning "Couldn't connect for label names, so labels may show as GUIDs: $($_.Exception.Message)" }
 }
-catch { Write-Warning "Get-Label failed, so labels will show as GUIDs: $($_.Exception.Message)" }
+if (Get-Command Get-Label -ErrorAction SilentlyContinue) {
+    try {
+        $all = @(Get-Label)
+        $byKey = @{}
+        foreach ($l in $all) { $byKey[[string]$l.Guid] = $l; if ($l.Name) { $byKey[[string]$l.Name] = $l } }
+        foreach ($l in $all) {
+            $parent = if ($l.ParentId) { $byKey[[string]$l.ParentId] } else { $null }
+            $labelName[([string]$l.Guid).ToLower()] = if ($parent) { "$($parent.DisplayName) / $($l.DisplayName)" } else { $l.DisplayName }
+        }
+    }
+    catch { Write-Warning "Get-Label failed, so labels may show as GUIDs: $($_.Exception.Message)" }
+}
 
 function Resolve-Label {
-    param($Rec)
-    $id = Get-Field $Rec $F.LabelId
+    param($Ad)
+    $id = (Get-Field $Ad $F.LabelId)[0]
     if ($id -and "$id" -match $guidRx) {
         $n = $labelName[("$id").ToLower()]
         if ($n) { return $n }
-        $nm = Get-Field $Rec $F.LabelNm
-        if ($nm -and "$nm" -notmatch $guidRx) { return [string]$nm }
-        return [string]$id
     }
-    $nm = Get-Field $Rec $F.LabelNm
+    $nm = (Get-Field $Ad $F.LabelNm)[0]
     if ($nm) { return [string]$nm }
     if ($id) { return [string]$id }
     return '(No label)'
 }
 
-# ---------------------------------------------------------------- pull events
+# ---------------------------------------------------------------- search, sliced by time
 
-$params = @{
-    StartTime    = $start
-    EndTime      = $end
-    OutputFormat = 'Json'
-    PageSize     = 5000
-    Filter1      = @('Activity') + $Activity
+# Each search: a probe for ResultCount, then paging with ReturnLargeSet. Slices with more than
+# $SliceLimit hits are split in half until they fit.
+function Get-AuditRecords {
+    param([datetime]$From, [datetime]$To, [hashtable]$Filter, [string]$What)
+
+    $probe = Invoke-WithRetry -What "$What count" -Script {
+        Search-UnifiedAuditLog -StartDate $From -EndDate $To @Filter -ResultSize 1 -SessionId ([guid]::NewGuid().ToString()) -ErrorAction Stop
+    }
+    $count = if ($probe) { [int](@($probe)[0].ResultCount) } else { 0 }
+    if ($count -eq 0) { return }
+
+    if ($count -gt $SliceLimit -and ($To - $From).TotalMinutes -gt 1) {
+        $mid = $From.AddTicks([long](($To - $From).Ticks / 2))
+        Get-AuditRecords -From $From -To $mid -Filter $Filter -What $What
+        Get-AuditRecords -From $mid -To $To -Filter $Filter -What $What
+        return
+    }
+    if ($count -gt $SliceLimit) { Write-Warning "$What : $count records in one minute at $From. Only the first 50,000 can be read." }
+
+    $sid = [guid]::NewGuid().ToString()
+    $got = 0
+    while ($true) {
+        $page = @(Invoke-WithRetry -What "$What page" -Script {
+            Search-UnifiedAuditLog -StartDate $From -EndDate $To @Filter -ResultSize 5000 -SessionId $sid -SessionCommand ReturnLargeSet -ErrorAction Stop
+        })
+        if (-not $page -or $page.Count -eq 0) { break }
+        $page
+        $got += $page.Count
+        Write-Progress -Activity "Reading audit log: $What" -Status ("{0:dd/MM HH:mm} to {1:dd/MM HH:mm}: {2:N0} of {3:N0}" -f $From, $To, $got, $count)
+        if ($got -ge $count) { break }
+    }
 }
-if ($Workload) { $params.Filter2 = @('Workload') + $Workload }
+
+# ---------------------------------------------------------------- aggregate
 
 if (-not (Test-Path $OutFolder)) { New-Item -ItemType Directory -Path $OutFolder | Out-Null }
 $rawPath = Join-Path $OutFolder "LabelActivity-Raw-$stamp.jsonl"
 if ($SaveRaw) { $rawWriter = [System.IO.StreamWriter]::new($rawPath, $false, [System.Text.UTF8Encoding]::new($false)) }
 
-# Aggregates
-$events      = 0
-$fieldsSeen  = [System.Collections.Generic.HashSet[string]]::new()
-$howRawSeen  = @{}
-$byKey4      = @{}   # label|how|workload|site -> event count
-$itemsAll    = [System.Collections.Generic.HashSet[string]]::new()
-$itemsLabel  = @{}   # label -> HashSet of items
-$itemsHow    = @{}   # how -> HashSet
-$itemsWl     = @{}   # workload -> HashSet
-$latest      = @{}   # item -> @{ Time; Label }
+$seenIds    = [System.Collections.Generic.HashSet[string]]::new()
+$events     = 0
+$dupes      = 0
+$fieldsSeen = [System.Collections.Generic.HashSet[string]]::new()
+$howRawSeen = @{}
+$howPathSeen = @{}
+$opsSeen    = @{}
+$byKey4     = @{}
+$itemsAll   = [System.Collections.Generic.HashSet[string]]::new()
+$itemsLabel = @{}
+$itemsHow   = @{}
+$itemsWl    = @{}
+$latest     = @{}
 
 function Add-ToSet { param($Map, $Key, $Item)
     if (-not $Map.ContainsKey($Key)) { $Map[$Key] = [System.Collections.Generic.HashSet[string]]::new() }
     [void]$Map[$Key].Add($Item)
 }
 
-Write-Host ("Pulling Activity explorer events {0:dd/MM/yyyy HH:mm} to {1:dd/MM/yyyy HH:mm} ({2})..." -f $start, $end, ($Activity -join ', ')) -ForegroundColor Cyan
-$page = 0
-do {
-    $page++
-    $res = Invoke-WithRetry -What "page $page" -Script { Export-ActivityExplorerData @params -ErrorAction Stop }
-    $recs = @()
-    if ($res.ResultData) { $recs = @($res.ResultData | ConvertFrom-Json) }
+function Add-Record {
+    param($Rec)
+    $id = [string]$Rec.Identity
+    if ($id -and -not $seenIds.Add($id)) { $script:dupes++; return }   # ReturnLargeSet can repeat records
+    $script:events++
 
-    foreach ($r in $recs) {
-        $events++
-        if ($fieldsSeen.Count -lt 500) { foreach ($p in $r.PSObject.Properties.Name) { [void]$fieldsSeen.Add($p) } }
-        if ($SaveRaw) { $rawWriter.WriteLine(($r | ConvertTo-Json -Compress -Depth 6)) }
+    $ad = $Rec.AuditData | ConvertFrom-Json
+    if ($fieldsSeen.Count -lt 500) { foreach ($p in $ad.PSObject.Properties.Name) { [void]$fieldsSeen.Add($p) } }
+    if ($SaveRaw) { $rawWriter.WriteLine($Rec.AuditData) }
 
-        $label  = Resolve-Label $r
-        $howRaw = [string](Get-Field $r $F.How)
-        $how    = Get-HowCategory $howRaw
-        if ($howRaw) { $howRawSeen[$howRaw] = 1 + [int]$howRawSeen[$howRaw] }
-        $wl     = [string](Get-Field $r $F.Workload); if (-not $wl) { $wl = '(Unknown)' }
-        $item   = [string](Get-Field $r $F.Item);     if (-not $item) { $item = "(event $events)" }
-        $site   = Get-SiteFromPath -Path $item -Wl $wl -Device ([string](Get-Field $r $F.Device))
-        $t      = Get-Field $r $F.Time
-        $time   = try { [datetime]$t } catch { [datetime]::MinValue }
+    $op = [string]$Rec.Operations
+    $opsSeen[$op] = 1 + [int]$opsSeen[$op]
 
-        $k = "$label`t$how`t$wl`t$site"
-        $byKey4[$k] = 1 + [int]$byKey4[$k]
-        [void]$itemsAll.Add($item)
-        Add-ToSet $itemsLabel $label $item
-        Add-ToSet $itemsHow $how $item
-        Add-ToSet $itemsWl $wl $item
-        $prev = $latest[$item]
-        if (-not $prev -or $time -ge $prev.Time) { $latest[$item] = @{ Time = $time; Label = $label } }
-    }
+    $label  = Resolve-Label $ad
+    $howF   = Get-Field $ad $F.How
+    $howRaw = [string]$howF[0]
+    if ($howF[1]) { $howPathSeen[$howF[1]] = 1 + [int]$howPathSeen[$howF[1]] }
+    $user   = [string]$ad.UserId
+    $how    = Get-HowCategory -How $howRaw -SystemUser ($user -match $systemRx)
+    $rawKey = "$($howF[1])=$howRaw | $op"
+    $howRawSeen[$rawKey] = 1 + [int]$howRawSeen[$rawKey]
 
-    Write-Progress -Activity 'Reading Activity explorer' -Status ("{0:N0} events, page {1}" -f $events, $page)
-    $params.PageCookie = $res.WaterMark
-} while (-not $res.LastPage -and $res.WaterMark -and $recs.Count -gt 0)
-Write-Progress -Activity 'Reading Activity explorer' -Completed
-if ($SaveRaw) { $rawWriter.Dispose() }
+    $wl   = [string](Get-Field $ad $F.Wl)[0]; if (-not $wl) { $wl = '(Unknown)' }
+    $item = [string](Get-Field $ad $F.Item)[0]; if (-not $item) { $item = "(record $id)" }
+    $site = Get-SiteFromPath -Path $item -SiteUrl ([string](Get-Field $ad $F.Site)[0]) -Wl $wl
+    $time = try { [datetime]$ad.CreationTime } catch { [datetime]$Rec.CreationDate }
 
-if ($events -eq 0) {
-    Write-Warning 'No events came back for this period and filter.'
+    $k = "$label`t$how`t$wl`t$site"
+    $byKey4[$k] = 1 + [int]$byKey4[$k]
+    [void]$itemsAll.Add($item)
+    Add-ToSet $itemsLabel $label $item
+    Add-ToSet $itemsHow $how $item
+    Add-ToSet $itemsWl $wl $item
+    $prev = $latest[$item]
+    if (-not $prev -or $time -ge $prev.Time) { $latest[$item] = @{ Time = $time; Label = $label } }
 }
 
-# Warn if the fields we rely on weren't there, so the mapping can be fixed after the first run.
+Write-Host ("Reading the audit log {0:dd/MM/yyyy HH:mm} to {1:dd/MM/yyyy HH:mm}..." -f $start, $end) -ForegroundColor Cyan
+Get-AuditRecords -From $start -To $end -Filter @{ Operations = $Operations } -What 'file label events' | ForEach-Object { Add-Record $_ }
+if (-not $NoEmail) {
+    Get-AuditRecords -From $start -To $end -Filter @{ RecordType = 'MIPLabel' } -What 'email label events' | ForEach-Object { Add-Record $_ }
+}
+Write-Progress -Activity 'Reading audit log' -Completed
+if ($SaveRaw) { $rawWriter.Dispose() }
+
+if ($events -eq 0) { Write-Warning 'No label events came back for this period. Check the account has an audit role and that auditing is on.' }
 foreach ($need in 'LabelId', 'How', 'Item') {
-    if (-not ($F[$need] | Where-Object { $fieldsSeen.Contains($_) })) {
-        Write-Warning "None of these fields were in the data: $($F[$need] -join ', '). Re-run with -SaveRaw and check the field names."
+    if ($events -and -not ($F[$need] | Where-Object { $fieldsSeen.Contains($_.Split('.')[0]) })) {
+        Write-Warning "None of these fields were in the data: $($F[$need] -join ', '). Re-run with -SaveRaw -Days 1 and check the field names."
     }
 }
 
@@ -301,12 +374,19 @@ $bySite = $split | Group-Object Site, Workload, Label | ForEach-Object {
     [pscustomobject]@{ Site = $_.Group[0].Site; Workload = $_.Group[0].Workload; Label = $_.Group[0].Label; Events = [int64]($_.Group | Measure-Object Events -Sum).Sum }
 } | Sort-Object Site, Label
 
+$howCheck = $howRawSeen.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
+    $parts = $_.Key -split ' \| ', 2
+    $fv = $parts[0] -split '=', 2
+    [pscustomobject]@{ Operation = $parts[1]; Field = $fv[0]; RawValue = $fv[1]; GroupedAs = (Get-HowCategory -How $fv[1] -SystemUser $false); Events = $_.Value }
+}
+
 function Get-HowItems { param($Name) if ($itemsHow.ContainsKey($Name)) { $itemsHow[$Name].Count } else { 0 } }
 $summary = @(
     [pscustomobject]@{ Metric = 'Total labelled items (distinct)'; Value = $itemsAll.Count }
     [pscustomobject]@{ Metric = 'Auto-labelled items';             Value = (Get-HowItems 'Auto-labelling') }
     [pscustomobject]@{ Metric = 'Manually labelled items';         Value = (Get-HowItems 'Manual') }
     [pscustomobject]@{ Metric = 'Labelled by default';             Value = (Get-HowItems 'Default label') }
+    [pscustomobject]@{ Metric = 'System, auto or default';         Value = (Get-HowItems 'System (auto or default)') }
     [pscustomobject]@{ Metric = 'How applied unknown';             Value = (Get-HowItems 'Unknown') }
     [pscustomobject]@{ Metric = 'Label events (all)';              Value = $events }
 )
@@ -316,20 +396,19 @@ $summary = @(
 $summary | Format-Table -AutoSize | Out-Host
 $byLabel | Format-Table -AutoSize | Out-Host
 $byWl    | Format-Table -AutoSize | Out-Host
-if ($howRawSeen.Count) {
-    Write-Host 'How-applied values seen (raw -> grouped):' -ForegroundColor Cyan
-    $howRawSeen.GetEnumerator() | Sort-Object Value -Descending |
-        ForEach-Object { [pscustomobject]@{ Raw = $_.Key; Grouped = (Get-HowCategory $_.Key); Events = $_.Value } } |
-        Format-Table -AutoSize | Out-Host
+if ($howCheck) {
+    Write-Host 'How-applied values seen (check the grouping):' -ForegroundColor Cyan
+    $howCheck | Format-Table -AutoSize | Out-Host
 }
+if ($dupes) { Write-Host "Skipped $dupes duplicate audit records." }
 
 $about = @(
-    [pscustomobject]@{ Item = 'Run at';     Value = (Get-Date -Format 'dd/MM/yyyy HH:mm') }
-    [pscustomobject]@{ Item = 'Period';     Value = ('{0:dd/MM/yyyy HH:mm} to {1:dd/MM/yyyy HH:mm}' -f $start, $end) }
-    [pscustomobject]@{ Item = 'Source';     Value = 'Microsoft Purview Activity explorer (Export-ActivityExplorerData), same data as the Information Protection dashboard' }
-    [pscustomobject]@{ Item = 'Activities'; Value = ($Activity -join ', ') }
-    [pscustomobject]@{ Item = 'Workloads';  Value = if ($Workload) { $Workload -join ', ' } else { 'All' } }
-    [pscustomobject]@{ Item = 'Note';       Value = 'Counts labelling activity in the period, not every labelled file. Distinct items = unique file/email paths. "Items latest is label" = items whose most recent label event in the period set this label.' }
+    [pscustomobject]@{ Item = 'Run at';      Value = (Get-Date -Format 'dd/MM/yyyy HH:mm') }
+    [pscustomobject]@{ Item = 'Period';      Value = ('{0:dd/MM/yyyy HH:mm} to {1:dd/MM/yyyy HH:mm}' -f $start, $end) }
+    [pscustomobject]@{ Item = 'Source';      Value = 'Unified audit log (Search-UnifiedAuditLog)' }
+    [pscustomobject]@{ Item = 'Operations';  Value = (($Operations + $(if (-not $NoEmail) { 'RecordType MIPLabel (email)' })) -join ', ') }
+    [pscustomobject]@{ Item = 'Seen';        Value = (($opsSeen.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '; ') }
+    [pscustomobject]@{ Item = 'Note';        Value = 'Counts label applied/changed events in the period, not every labelled file. Distinct items = unique file paths or emails. "Items latest is label" = items whose most recent label event in the period set this label. The how-applied grouping for files is not documented by Microsoft; see the How applied check sheet.' }
     [pscustomobject]@{ Item = 'Fields seen'; Value = (($fieldsSeen | Sort-Object) -join ', ') }
 )
 
@@ -342,6 +421,7 @@ $sheets = [ordered]@{
     'By workload'      = $byWl
     'By label and how' = $byLabelHow
     'By site'          = $bySite
+    'How applied check' = $howCheck
     'About'            = $about
 }
 
@@ -354,12 +434,11 @@ if ($useExcel) {
     foreach ($name in $sheets.Keys) {
         $data = @($sheets[$name])
         if (-not $data) { continue }
-        $tbl = ($name -replace '[^A-Za-z]', '')
         if ($name -eq 'About') {
             $data | Export-Excel -Path $xlsx -WorksheetName $name -AutoSize -BoldTopRow
         }
         else {
-            $data | Export-Excel -Path $xlsx -WorksheetName $name -TableName $tbl -TableStyle Medium2 -AutoSize -FreezeTopRow -BoldTopRow
+            $data | Export-Excel -Path $xlsx -WorksheetName $name -TableName ($name -replace '[^A-Za-z]', '') -TableStyle Medium2 -AutoSize -FreezeTopRow -BoldTopRow
         }
     }
     Write-Host "Saved: $xlsx" -ForegroundColor Green
@@ -371,4 +450,4 @@ else {
         Write-Host "Saved: $p"
     }
 }
-if ($SaveRaw) { Write-Host "Raw events: $rawPath" }
+if ($SaveRaw) { Write-Host "Raw audit data: $rawPath" }
