@@ -15,6 +15,8 @@
         (Office for the web, SharePoint details pane, Teams Files tab, auto-labelling policies)
       - SensitivityLabelApplied, SensitivityLabelUpdated (Microsoft 365 desktop and mobile apps)
       - RecordType MIPLabel (emails labelled in the Exchange transport pipeline)
+      - RecordType MipAutoLabelSharePointItem (files labelled by auto-labelling policies in
+        SharePoint and OneDrive; these are most of the dashboard's auto-labelled items)
 
     Search-UnifiedAuditLog returns at most 50,000 records per search, so the period is split into
     smaller time slices automatically until each slice is under the limit.
@@ -42,6 +44,9 @@
 .PARAMETER NoEmail
     Skip email label events (RecordType MIPLabel).
 
+.PARAMETER NoAutoLabelRecords
+    Skip auto-labelling policy records (RecordType MipAutoLabelSharePointItem).
+
 .PARAMETER SaveRaw
     Also save every audit record's AuditData as JSON lines (can be large).
 
@@ -66,6 +71,8 @@ param(
     [string[]]$Operations = @('FileSensitivityLabelApplied', 'FileSensitivityLabelChanged', 'SensitivityLabelApplied', 'SensitivityLabelUpdated'),
 
     [switch]$NoEmail,
+
+    [switch]$NoAutoLabelRecords,
 
     [string]$UserPrincipalName,
 
@@ -165,9 +172,9 @@ $systemRx = 'app@sharepoint|sharepoint\\system|^nt authority|serviceprincipal|^s
 
 # AuditData field paths. The first one present wins.
 $F = @{
-    LabelId = 'SensitivityLabelId', 'SensitivityLabelEventData.SensitivityLabelId', 'LabelId', 'DestinationLabel'
+    LabelId = 'SensitivityLabelId', 'SensitivityLabelEventData.SensitivityLabelId', 'LabelId', 'AppliedSensitivityLabelId', 'TargetLabelId', 'DestinationLabel'
     LabelNm = 'LabelName', 'SensitivityLabelName'
-    How     = 'SensitivityLabelEventData.ActionSource', 'ActionSource', 'ApplicationMode', 'SensitivityLabelEventData.LabelEventType', 'LabelAction'
+    How     = 'SensitivityLabelEventData.ActionSource', 'ActionSource', 'ApplicationMode'
     Item    = 'ObjectId', 'ItemName', 'SourceFileName'
     Site    = 'SiteUrl'
     Wl      = 'Workload'
@@ -267,6 +274,10 @@ function Get-AuditRecords {
 if (-not (Test-Path $OutFolder)) { New-Item -ItemType Directory -Path $OutFolder | Out-Null }
 $rawPath = Join-Path $OutFolder "LabelActivity-Raw-$stamp.jsonl"
 if ($SaveRaw) { $rawWriter = [System.IO.StreamWriter]::new($rawPath, $false, [System.Text.UTF8Encoding]::new($false)) }
+# Always keep a few records of each operation, so field names can be checked without -SaveRaw.
+$samplePath = Join-Path $OutFolder "LabelActivity-Sample-$stamp.jsonl"
+$sampleWriter = [System.IO.StreamWriter]::new($samplePath, $false, [System.Text.UTF8Encoding]::new($false))
+$sampleCount = @{}
 
 $seenIds    = [System.Collections.Generic.HashSet[string]]::new()
 $events     = 0
@@ -298,7 +309,13 @@ function Add-Record {
     if ($SaveRaw) { $rawWriter.WriteLine($Rec.AuditData) }
 
     $op = [string]$Rec.Operations
-    $opsSeen[$op] = 1 + [int]$opsSeen[$op]
+    $rt = [string]$Rec.RecordType
+    $opKey = if ($rt -match 'MipAutoLabel') { "$op ($rt)" } else { $op }
+    $opsSeen[$opKey] = 1 + [int]$opsSeen[$opKey]
+    if ([int]$sampleCount[$opKey] -lt 5) {
+        $sampleCount[$opKey] = 1 + [int]$sampleCount[$opKey]
+        $sampleWriter.WriteLine((@{ RecordType = $rt; Operation = $op; AuditData = $ad } | ConvertTo-Json -Compress -Depth 8))
+    }
 
     $label  = Resolve-Label $ad
     $howF   = Get-Field $ad $F.How
@@ -306,7 +323,8 @@ function Add-Record {
     if ($howF[1]) { $howPathSeen[$howF[1]] = 1 + [int]$howPathSeen[$howF[1]] }
     $user   = [string]$ad.UserId
     $how    = Get-HowCategory -How $howRaw -SystemUser ($user -match $systemRx)
-    $rawKey = "$($howF[1])=$howRaw | $op"
+    if ($rt -match 'MipAutoLabel') { $how = 'Auto-labelling'; $howF = @($howRaw, '(record type)') }   # auto-labelling policy record
+    $rawKey = "$($howF[1])=$howRaw | $opKey"
     $howRawSeen[$rawKey] = 1 + [int]$howRawSeen[$rawKey]
 
     $wl   = [string](Get-Field $ad $F.Wl)[0]; if (-not $wl) { $wl = '(Unknown)' }
@@ -329,8 +347,12 @@ Get-AuditRecords -From $start -To $end -Filter @{ Operations = $Operations } -Wh
 if (-not $NoEmail) {
     Get-AuditRecords -From $start -To $end -Filter @{ RecordType = 'MIPLabel' } -What 'email label events' | ForEach-Object { Add-Record $_ }
 }
+if (-not $NoAutoLabelRecords) {
+    Get-AuditRecords -From $start -To $end -Filter @{ RecordType = 'MipAutoLabelSharePointItem' } -What 'auto-labelling policy records' | ForEach-Object { Add-Record $_ }
+}
 Write-Progress -Activity 'Reading audit log' -Completed
 if ($SaveRaw) { $rawWriter.Dispose() }
+$sampleWriter.Dispose()
 
 if ($events -eq 0) { Write-Warning 'No label events came back for this period. Check the account has an audit role and that auditing is on.' }
 foreach ($need in 'LabelId', 'How', 'Item') {
@@ -377,7 +399,7 @@ $bySite = $split | Group-Object Site, Workload, Label | ForEach-Object {
 $howCheck = $howRawSeen.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
     $parts = $_.Key -split ' \| ', 2
     $fv = $parts[0] -split '=', 2
-    [pscustomobject]@{ Operation = $parts[1]; Field = $fv[0]; RawValue = $fv[1]; GroupedAs = (Get-HowCategory -How $fv[1] -SystemUser $false); Events = $_.Value }
+    [pscustomobject]@{ Operation = $parts[1]; Field = $fv[0]; RawValue = $fv[1]; GroupedAs = $(if ($fv[0] -eq '(record type)') { 'Auto-labelling' } else { Get-HowCategory -How $fv[1] -SystemUser $false }); Events = $_.Value }
 }
 
 function Get-HowItems { param($Name) if ($itemsHow.ContainsKey($Name)) { $itemsHow[$Name].Count } else { 0 } }
@@ -406,7 +428,7 @@ $about = @(
     [pscustomobject]@{ Item = 'Run at';      Value = (Get-Date -Format 'dd/MM/yyyy HH:mm') }
     [pscustomobject]@{ Item = 'Period';      Value = ('{0:dd/MM/yyyy HH:mm} to {1:dd/MM/yyyy HH:mm}' -f $start, $end) }
     [pscustomobject]@{ Item = 'Source';      Value = 'Unified audit log (Search-UnifiedAuditLog)' }
-    [pscustomobject]@{ Item = 'Operations';  Value = (($Operations + $(if (-not $NoEmail) { 'RecordType MIPLabel (email)' })) -join ', ') }
+    [pscustomobject]@{ Item = 'Operations';  Value = (($Operations + $(if (-not $NoEmail) { 'RecordType MIPLabel (email)' }) + $(if (-not $NoAutoLabelRecords) { 'RecordType MipAutoLabelSharePointItem (auto-labelling policies)' })) -join ', ') }
     [pscustomobject]@{ Item = 'Seen';        Value = (($opsSeen.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '; ') }
     [pscustomobject]@{ Item = 'Note';        Value = 'Counts label applied/changed events in the period, not every labelled file. Distinct items = unique file paths or emails. "Items latest is label" = items whose most recent label event in the period set this label. The how-applied grouping for files is not documented by Microsoft; see the How applied check sheet.' }
     [pscustomobject]@{ Item = 'Fields seen'; Value = (($fieldsSeen | Sort-Object) -join ', ') }
@@ -450,4 +472,5 @@ else {
         Write-Host "Saved: $p"
     }
 }
+Write-Host "Sample records (5 per operation): $samplePath"
 if ($SaveRaw) { Write-Host "Raw audit data: $rawPath" }

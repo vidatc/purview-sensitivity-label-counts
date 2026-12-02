@@ -83,6 +83,7 @@ It reads these label events (names from Microsoft's audit activity list):
 | `FileSensitivityLabelApplied`, `FileSensitivityLabelChanged` | Office for the web, SharePoint details pane, Teams Files tab, auto-labelling policies |
 | `SensitivityLabelApplied`, `SensitivityLabelUpdated` | Microsoft 365 desktop and mobile apps |
 | RecordType `MIPLabel` | Emails labelled in Exchange (skip with `-NoEmail`) |
+| RecordType `MipAutoLabelSharePointItem` | Files labelled by auto-labelling policies in SharePoint and OneDrive, usually most of the dashboard's auto-labelled items (skip with `-NoAutoLabelRecords`) |
 
 A search stops at 50,000 records, so the script splits the period into smaller time slices until each one fits. Duplicate records are skipped.
 
@@ -102,6 +103,7 @@ A search stops at 50,000 records, so the script splits the period into smaller t
 | `-Days 7` | Period back from now (1 to 180, default 30) |
 | `-StartDate` / `-EndDate` | Exact period instead of `-Days` |
 | `-NoEmail` | Files only, no email label events |
+| `-NoAutoLabelRecords` | Leave out auto-labelling policy records |
 | `-SaveRaw` | Also save every audit record to `LabelActivity-Raw-<date>.jsonl` |
 | `-Csv` | CSV files instead of Excel |
 | `-UserPrincipalName <email>` | Sign in as this account without the account picker |
@@ -120,10 +122,14 @@ A search stops at 50,000 records, so the script splits the period into smaller t
 
 Plus **How applied check** (each raw "how applied" value and the group it was put in) and **About** (period, source, events seen, field names).
 
+It also saves `LabelActivity-Sample-<date>.jsonl`: 5 raw records of each operation, for checking field names.
+
 ### Good to know
 
 - It counts labelling **activity** in the period, not every labelled file. For files that have each label now, use `Get-LabelCounts.ps1`.
 - Audit log history is 180 days on standard licensing.
+- Without `MipAutoLabelSharePointItem` the SharePoint numbers come out far too low: auto-labelling policies don't write `FileSensitivityLabelApplied` for every file they label.
+- Auto-labelling policy records are always grouped as auto-labelling. A file can have both an auto-labelling record and a `FileSensitivityLabelApplied` event, so use the distinct item counts rather than events.
 - Microsoft doesn't document which audit field says *how* a file was labelled. The script reads `SensitivityLabelEventData.ActionSource` (then `ActionSource`, `ApplicationMode`) and groups 1 = default, 2 = auto, 3 or 4 = manual. For email, `ApplicationMode` Privileged = manual and Standard = auto, which is documented. Check the **How applied check** sheet after the first run.
 - Endpoint device labelling isn't in these audit events, so the dashboard's "Endpoint devices" number isn't included.
 - Tested with fake records only so far: `.\tests\Test-LabelActivityWithFakeData.ps1`.
