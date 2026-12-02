@@ -22,8 +22,9 @@ $global:pool = @(
     New-Rec 5 'SensitivityLabelApplied' 'SensitivityLabelAction' 20 @{ Workload = 'SharePoint'; UserId = 'jo@contoso.com'; ObjectId = "$site/Docs/d.docx"; SensitivityLabelId = '00000000-0000-0000-0000-000000000001' }
     New-Rec 6 'MIPLabel' 'MIPLabel' 10 @{ Workload = 'Exchange'; UserId = 'jo@contoso.com'; ItemName = '<m1@contoso.com>'; LabelId = '00000000-0000-0000-0000-000000000002'; LabelName = 'Confidential'; ApplicationMode = 'Privileged' }
     New-Rec 6 'MIPLabel' 'MIPLabel' 10 @{ Workload = 'Exchange'; UserId = 'jo@contoso.com'; ItemName = '<m1@contoso.com>'; LabelId = '00000000-0000-0000-0000-000000000002'; LabelName = 'Confidential'; ApplicationMode = 'Privileged' }  # duplicate
-    New-Rec 7 'MipAutoLabelSharePointItem' 'MipAutoLabelSharePointItem' 5 @{ Workload = 'SharePoint'; UserId = 'SHAREPOINT\system'; ObjectId = "$site/Docs/e.docx"; SensitivityLabelId = '00000000-0000-0000-0000-000000000001' }
-    New-Rec 8 'MipAutoLabelSharePointItem' 'MipAutoLabelSharePointItem' 4 @{ Workload = 'SharePoint'; UserId = 'SHAREPOINT\system'; ObjectId = "$site/Docs/f.docx"; SensitivityLabelId = '00000000-0000-0000-0000-000000000001' }
+    New-Rec 7 'AutoSensitivityLabelRuleMatch' 'MipAutoLabelSharePointItem' 5 @{ Workload = 'SharePoint'; UserId = 'Policy'; RuleMode = 'Enforce'; ObjectId = 'SPO_x1'; LabelId = '00000000-0000-0000-0000-000000000001'; SharePointMetaData = @{ FilePathUrl = "$site/Docs/e.docx"; SiteCollectionUrl = $site } }
+    New-Rec 8 'AutoSensitivityLabelRuleMatch' 'MipAutoLabelSharePointItem' 4 @{ Workload = 'SharePoint'; UserId = 'Policy'; RuleMode = 'Enforce'; ObjectId = 'SPO_x2'; LabelId = '00000000-0000-0000-0000-000000000001'; SharePointMetaData = @{ FilePathUrl = "$site/Docs/f.docx"; SiteCollectionUrl = $site } }
+    New-Rec 9 'AutoSensitivityLabelRuleMatch' 'MipAutoLabelSharePointItem' 3 @{ Workload = 'SharePoint'; UserId = 'Policy_test'; RuleMode = 'Audit'; ObjectId = 'SPO_x3'; LabelId = ''; SharePointMetaData = @{ FilePathUrl = "$site/Docs/g.docx"; SiteCollectionUrl = $site } }  # simulation, skipped
 )
 $global:sessions = @{}
 
@@ -40,5 +41,5 @@ function Search-UnifiedAuditLog {
 }
 
 & (Join-Path $PSScriptRoot '..\Get-LabelActivity.ps1') -SkipConnect -Days 3 -SliceLimit 3 -OutFolder (Join-Path $PSScriptRoot 'out')
-# Expected: 7 distinct items, 8 events (1 duplicate skipped). Auto 4 (2 ActionSource + 2 auto-label records), default 1,
+# Expected: 7 distinct items, 8 events (1 duplicate and 1 simulation match skipped). Auto 4 (2 ActionSource + 2 auto-label records), default 1,
 # manual 2, unknown 1 (d.docx has no how field). By label: Internal 5 events, Confidential 2, Confidential / All Employees 1.

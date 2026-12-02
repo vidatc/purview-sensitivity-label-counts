@@ -15,8 +15,8 @@
         (Office for the web, SharePoint details pane, Teams Files tab, auto-labelling policies)
       - SensitivityLabelApplied, SensitivityLabelUpdated (Microsoft 365 desktop and mobile apps)
       - RecordType MIPLabel (emails labelled in the Exchange transport pipeline)
-      - RecordType MipAutoLabelSharePointItem (files labelled by auto-labelling policies in
-        SharePoint and OneDrive; these are most of the dashboard's auto-labelled items)
+      - RecordType MipAutoLabelSharePointItem (auto-labelling policies in SharePoint and OneDrive).
+        Simulation matches (RuleMode "Audit", no LabelId) are skipped: they aren't labels.
 
     Search-UnifiedAuditLog returns at most 50,000 records per search, so the period is split into
     smaller time slices automatically until each slice is under the limit.
@@ -175,8 +175,8 @@ $F = @{
     LabelId = 'SensitivityLabelId', 'SensitivityLabelEventData.SensitivityLabelId', 'LabelId', 'AppliedSensitivityLabelId', 'TargetLabelId', 'DestinationLabel'
     LabelNm = 'LabelName', 'SensitivityLabelName'
     How     = 'SensitivityLabelEventData.ActionSource', 'ActionSource', 'ApplicationMode'
-    Item    = 'ObjectId', 'ItemName', 'SourceFileName'
-    Site    = 'SiteUrl'
+    Item    = 'SharePointMetaData.FilePathUrl', 'ObjectId', 'ItemName', 'SourceFileName'
+    Site    = 'SiteUrl', 'SharePointMetaData.SiteCollectionUrl'
     Wl      = 'Workload'
 }
 
@@ -282,6 +282,7 @@ $sampleCount = @{}
 $seenIds    = [System.Collections.Generic.HashSet[string]]::new()
 $events     = 0
 $dupes      = 0
+$simSkipped = 0
 $fieldsSeen = [System.Collections.Generic.HashSet[string]]::new()
 $howRawSeen = @{}
 $howPathSeen = @{}
@@ -302,14 +303,23 @@ function Add-Record {
     param($Rec)
     $id = [string]$Rec.Identity
     if ($id -and -not $seenIds.Add($id)) { $script:dupes++; return }   # ReturnLargeSet can repeat records
-    $script:events++
 
     $ad = $Rec.AuditData | ConvertFrom-Json
+    $rt = [string]$Rec.RecordType
+    # Auto-labelling simulation: the policy matched the file but applied no label.
+    if ($rt -match 'MipAutoLabel' -and ($ad.RuleMode -eq 'Audit' -or -not $ad.LabelId)) {
+        $script:simSkipped++
+        if ([int]$sampleCount['(simulation)'] -lt 5) {
+            $sampleCount['(simulation)'] = 1 + [int]$sampleCount['(simulation)']
+            $sampleWriter.WriteLine((@{ RecordType = $rt; Operation = [string]$Rec.Operations; Skipped = 'simulation'; AuditData = $ad } | ConvertTo-Json -Compress -Depth 8))
+        }
+        return
+    }
+    $script:events++
     if ($fieldsSeen.Count -lt 500) { foreach ($p in $ad.PSObject.Properties.Name) { [void]$fieldsSeen.Add($p) } }
     if ($SaveRaw) { $rawWriter.WriteLine($Rec.AuditData) }
 
     $op = [string]$Rec.Operations
-    $rt = [string]$Rec.RecordType
     $opKey = if ($rt -match 'MipAutoLabel') { "$op ($rt)" } else { $op }
     $opsSeen[$opKey] = 1 + [int]$opsSeen[$opKey]
     if ([int]$sampleCount[$opKey] -lt 5) {
@@ -423,6 +433,7 @@ if ($howCheck) {
     $howCheck | Format-Table -AutoSize | Out-Host
 }
 if ($dupes) { Write-Host "Skipped $dupes duplicate audit records." }
+if ($simSkipped) { Write-Host "Skipped $simSkipped auto-labelling simulation matches (RuleMode Audit, no label applied)." }
 
 $about = @(
     [pscustomobject]@{ Item = 'Run at';      Value = (Get-Date -Format 'dd/MM/yyyy HH:mm') }
@@ -431,6 +442,7 @@ $about = @(
     [pscustomobject]@{ Item = 'Operations';  Value = (($Operations + $(if (-not $NoEmail) { 'RecordType MIPLabel (email)' }) + $(if (-not $NoAutoLabelRecords) { 'RecordType MipAutoLabelSharePointItem (auto-labelling policies)' })) -join ', ') }
     [pscustomobject]@{ Item = 'Seen';        Value = (($opsSeen.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '; ') }
     [pscustomobject]@{ Item = 'Note';        Value = 'Counts label applied/changed events in the period, not every labelled file. Distinct items = unique file paths or emails. "Items latest is label" = items whose most recent label event in the period set this label. The how-applied grouping for files is not documented by Microsoft; see the How applied check sheet.' }
+    [pscustomobject]@{ Item = 'Simulation matches skipped'; Value = $simSkipped }
     [pscustomobject]@{ Item = 'Fields seen'; Value = (($fieldsSeen | Sort-Object) -join ', ') }
 )
 
