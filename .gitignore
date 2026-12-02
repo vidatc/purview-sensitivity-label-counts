@@ -1,3 +1,6 @@
 LabelCounts-*.csv
 LabelCounts-*.xlsx
 tests/out/
+LabelActivity-*.xlsx
+LabelActivity-*.csv
+LabelActivity-Raw-*.jsonl
