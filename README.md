@@ -1,6 +1,6 @@
 # Purview sensitivity label counts
 
-Two scripts that report sensitivity label use across a Microsoft 365 tenant:
+Scripts that report sensitivity label use across a Microsoft 365 tenant:
 
 | | `Get-LabelCounts.ps1` | `Get-LabelActivity.ps1` |
 |---|---|---|
@@ -11,6 +11,8 @@ Two scripts that report sensitivity label use across a Microsoft 365 tenant:
 | Workloads | SharePoint, OneDrive | SharePoint, OneDrive, Exchange, endpoint devices |
 
 If your numbers need to match the Purview dashboard, use `Get-LabelActivity.ps1`. [Jump to it](#label-activity-matches-the-purview-dashboard).
+
+For a weekly monitoring run with fixed CSV outputs (by label, by workload, by SharePoint site, and labelled vs unlabelled per site), use `Get-WeeklyLabelCounts.ps1`. [Jump to it](#weekly-label-counts-by-workload-and-site).
 
 ## Label counts (Content Explorer)
 
@@ -71,6 +73,64 @@ A Microsoft sign-in window opens. Sign in with the admin account that has the ro
 ```
 
 The expected numbers are listed at the bottom of the test file. So far the script has only been tested this way, not yet against a real tenant.
+
+## Weekly label counts (by workload and site)
+
+`Get-WeeklyLabelCounts.ps1` is a weekly monitoring run. It counts files and emails per sensitivity label with Content Explorer, and adds total files per SharePoint site from the Microsoft Graph usage report, so you can see labelled vs unlabelled per site. It changes nothing in the tenant.
+
+### Before you run it
+
+- **Windows PowerShell 5.1** (`powershell.exe`). PowerShell 7 can break `Connect-IPPSSession`, so the script stops if you start it from PowerShell 7
+- ExchangeOnlineManagement 3.x and Microsoft.Graph.Authentication (`Install-Module <name> -Scope CurrentUser`)
+- The sign-in account needs the **Content Explorer List Viewer** role
+- For total and unlabelled counts per site: `Reports.Read.All` consented for Microsoft Graph Command Line Tools, and site URLs not hidden in the usage reports (M365 admin centre > Settings > Org settings > Reports). Without these the run still completes, with labelled counts only
+- Edit the label list at the top of the script (`$LabelList`) to match your labels
+
+### Run it
+
+```powershell
+.\Get-WeeklyLabelCounts.ps1 -ExportFolder "C:\LabelMonitoring\Exports"
+```
+
+There are two sign-ins: a Microsoft Graph device code first, then a Purview browser sign-in.
+
+| Option | What it does |
+|---|---|
+| `-ExportFolder <path>` | Where the 4 CSVs go (required) |
+| `-SkipUsageReport` | Don't call Graph. Site totals then have labelled counts only |
+| `-UsageReportCsv <path>` | Use a saved usage report CSV instead of calling Graph |
+| `-UserPrincipalName <upn>` | Account for the Purview sign-in |
+| `-LogRoot <path>` | Where logs go (default `Documents\LabelMonitoring\Logs`) |
+
+### What you get
+
+| File | One row per |
+|---|---|
+| `LabelTotals_<yyyyMMdd>.csv` | Label: SharePoint, OneDrive, Email, Total |
+| `LabelByWorkload_<yyyyMMdd>.csv` | Label and workload |
+| `LabelBySite_<yyyyMMdd>.csv` | SharePoint site and label |
+| `SiteTotals_<yyyyMMdd>.csv` | SharePoint site: total files, labelled, unlabelled, % labelled |
+
+- A second run on the same day adds `_HHmmss` to all 4 names. Nothing is overwritten.
+- The log is `run.log` in a dated folder under `-LogRoot`, with Content Explorer's raw per-site data in `raw\`.
+
+### Good to know
+
+- Content Explorer numbers can be **up to about 7 days behind**, and the usage report is a 7-day snapshot.
+- The script checks that the per-site rows add up to the SharePoint total for each label and warns if they don't. If that happens, check the field names in `raw\` against `$SiteUrlFields` and `$CountFields` at the top of the script.
+- A warning that "TotalCount might be different" from `Export-ContentExplorerData` is normal.
+
+### Testing
+
+`tests\Test-WeeklyLabelCountsWithFakeData.ps1` runs the script against stand-in cmdlets and a fake usage report. Run it in Windows PowerShell 5.1:
+
+```powershell
+.\tests\Test-WeeklyLabelCountsWithFakeData.ps1 -Case normal     # all 4 CSVs filled
+.\tests\Test-WeeklyLabelCountsWithFakeData.ps1 -Case concealed  # usage report hides site URLs
+.\tests\Test-WeeklyLabelCountsWithFakeData.ps1 -Case badfield   # unknown field names, reconcile warning
+```
+
+This script has also been run against a real tenant.
 
 ## Label activity (matches the Purview dashboard)
 
